@@ -92,22 +92,32 @@ async function main() {
   const GUARDIAN_ROLE = await engine.GUARDIAN_ROLE();
   const PAUSER_ROLE = await engine.PAUSER_ROLE();
   const MINTER_ROLE = await psdToken.MINTER_ROLE();
+  const PSD_ADMIN_ROLE = await psdToken.DEFAULT_ADMIN_ROLE();
 
-  const safeHasAdmin = await engine.hasRole(DEFAULT_ADMIN_ROLE, safeAddress);
-  const safeHasExecutor = await engine.hasRole(EXECUTOR_ROLE, safeAddress);
-  const safeHasGuardian = await engine.hasRole(GUARDIAN_ROLE, safeAddress);
-  const safeHasPauser = await engine.hasRole(PAUSER_ROLE, safeAddress);
-  const safeHasMinter = await psdToken.hasRole(MINTER_ROLE, safeAddress);
-  const deployerHasAdmin = await engine.hasRole(DEFAULT_ADMIN_ROLE, deployer.address);
+  const safeHasEngineRoles =
+    (await engine.hasRole(DEFAULT_ADMIN_ROLE, safeAddress)) &&
+    (await engine.hasRole(EXECUTOR_ROLE, safeAddress)) &&
+    (await engine.hasRole(GUARDIAN_ROLE, safeAddress)) &&
+    (await engine.hasRole(PAUSER_ROLE, safeAddress));
 
-  if (!safeHasAdmin || !safeHasExecutor || !safeHasGuardian || !safeHasPauser || !safeHasMinter) {
+  const safeHasPsdRoles =
+    (await psdToken.hasRole(PSD_ADMIN_ROLE, safeAddress)) &&
+    (await psdToken.hasRole(MINTER_ROLE, safeAddress));
+
+  if (!safeHasEngineRoles || !safeHasPsdRoles) {
     throw new Error("Role Verification Failed: Safe 2-of-3 is missing one or more required roles!");
   }
-  if (deployerHasAdmin && safeAddress.toLowerCase() !== deployer.address.toLowerCase()) {
-    throw new Error("Role Verification Failed: Deployer still holds DEFAULT_ADMIN_ROLE!");
+
+  if (safeAddress.toLowerCase() !== deployer.address.toLowerCase()) {
+    const deployerHasEngineAdmin = await engine.hasRole(DEFAULT_ADMIN_ROLE, deployer.address);
+    const deployerHasPsdAdmin = await psdToken.hasRole(PSD_ADMIN_ROLE, deployer.address);
+    const deployerHasPsdMinter = await psdToken.hasRole(MINTER_ROLE, deployer.address);
+    if (deployerHasEngineAdmin || deployerHasPsdAdmin || deployerHasPsdMinter) {
+      throw new Error("Role Verification Failed: Deployer still holds privileged roles!");
+    }
   }
 
-  console.log("  Role Custody Check   : PASSED (All roles strictly held by Safe 2-of-3)");
+  console.log("  Role Custody Check   : PASSED (All Engine & PSDToken roles strictly held by Safe 2-of-3)");
 
   // 4. Export Deployment Manifest JSON
   const manifest = {

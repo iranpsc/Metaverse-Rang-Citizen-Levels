@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import "../interfaces/IHadETasarPlugins.sol";
+// ============================================================================
+// Standalone Mock Plugins (Zero External or Relative Imports)
+// 100% ABI-Compatible with HadETasarEngine v2.4 & IHadETasarPlugins
+// ============================================================================
 
 interface IHadETasarEngineMockTarget {
     function marketLeaseCapacity(
@@ -16,7 +19,7 @@ interface IHadETasarEngineMockTarget {
     function judicialSetPenalty(address citizen, uint256 penaltyBps) external;
 }
 
-contract MockCitizenshipLevelProvider is ICitizenshipLevelProvider {
+contract MockCitizenshipLevelProvider {
     address public owner;
     mapping(address => uint8) private _levels;
 
@@ -45,12 +48,12 @@ contract MockCitizenshipLevelProvider is ICitizenshipLevelProvider {
         }
     }
 
-    function getCitizenLevel(address user) external view override returns (uint8) {
+    function getCitizenLevel(address user) external view returns (uint8) {
         return _levels[user];
     }
 }
 
-contract MockProposalRuleHook is IProposalRuleHook {
+contract MockProposalRuleHook {
     uint256 public constant SETTLEMENT_COOLDOWN = 13 days;
     uint256 public lastSettlementLiberatedAt;
     uint256 public overrideVotingPeriod;
@@ -74,7 +77,7 @@ contract MockProposalRuleHook is IProposalRuleHook {
         bool,
         uint256,
         uint256
-    ) external view override returns (uint256) {
+    ) external view returns (uint256) {
         return overrideVotingPeriod;
     }
 
@@ -86,7 +89,7 @@ contract MockProposalRuleHook is IProposalRuleHook {
         bool isSettlementLiberation,
         uint256,
         uint256 multiplierBps
-    ) external view override {
+    ) external view {
         if (isSettlementLiberation) {
             if (enforceMultiplierOneOnSettlement && multiplierBps != 10_000) {
                 revert SettlementMultiplierMustBeOne();
@@ -100,21 +103,21 @@ contract MockProposalRuleHook is IProposalRuleHook {
         }
     }
 
-    function onVoteCast(uint256, address, uint8, bool, uint256, uint256) external pure override {}
+    function onVoteCast(uint256, address, uint8, bool, uint256, uint256) external pure {}
 
     function onProposalExecuted(
         uint256,
         address,
         bool isSettlementLiberation,
         uint256
-    ) external override {
+    ) external {
         if (isSettlementLiberation) {
             lastSettlementLiberatedAt = block.timestamp;
         }
     }
 }
 
-contract MockQuorumCalculator is IQuorumCalculator {
+contract MockQuorumCalculator {
     uint256 public multiplierPercent = 100;
 
     function setMultiplierPercent(uint256 percent) external {
@@ -126,12 +129,12 @@ contract MockQuorumCalculator is IQuorumCalculator {
         uint8,
         bool,
         uint256 baseQuorumScaled
-    ) external view override returns (uint256) {
+    ) external view returns (uint256) {
         return (baseQuorumScaled * multiplierPercent) / 100;
     }
 }
 
-contract MockHadETasarMarket is IHadETasarMarket {
+contract MockHadETasarMarket {
     address public lastLessor;
     address public lastLessee;
     uint256 public lastAmountScaled;
@@ -149,7 +152,7 @@ contract MockHadETasarMarket is IHadETasarMarket {
         address lessee,
         uint256 amountScaled,
         uint256 expiresAt
-    ) external override {
+    ) external {
         lastLessor = lessor;
         lastLessee = lessee;
         lastAmountScaled = amountScaled;
@@ -179,7 +182,7 @@ contract MockHadETasarMarket is IHadETasarMarket {
     }
 }
 
-contract MockJudicialModule is IJudicialModule {
+contract MockJudicialModule {
     address public lastCitizen;
     bool public lastUnfrozen;
     uint256 public lastPenaltyBps;
@@ -190,7 +193,7 @@ contract MockJudicialModule is IJudicialModule {
         address citizen,
         bool unfrozen,
         uint256 newPenaltyBps
-    ) external override {
+    ) external {
         lastCitizen = citizen;
         lastUnfrozen = unfrozen;
         lastPenaltyBps = newPenaltyBps;

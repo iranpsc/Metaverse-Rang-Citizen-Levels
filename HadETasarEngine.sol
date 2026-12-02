@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 // ============================================================================
 // Minimal Standalone OpenZeppelin-Compatible Security & Math Modules
-// Zero External Imports (Compiles offline in Hardhat & Remix without viaIR)
+// Zero External or Relative Imports (Compiles offline in Remix & Hardhat)
 // ============================================================================
 
 abstract contract Context {
@@ -268,7 +268,7 @@ interface IJudicialModule {
 }
 
 // ============================================================================
-// HadETasarEngine Core Kernel v2.3 — Audited Final Freeze (MR-GOV-SPEC-001)
+// HadETasarEngine Core Kernel v2.4 — Stack-Safe Production Freeze
 // ============================================================================
 
 contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
@@ -294,6 +294,7 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
     uint256 public constant MAX_VOTING_PERIOD = 60 days;
     uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
     uint256 public constant MAX_TIMELOCK_DELAY = 30 days;
+    uint256 public constant MAX_LEASE_DURATION = 60 days;
 
     uint256 public constant MAX_ACTIVE_LEASES = 16;
     uint8 public constant MAX_TIER = 13;
@@ -345,6 +346,30 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
         bool isSettlementLiberation;
         uint256 settlementRadiusMeters;
         bool executed;
+    }
+
+    // Internal memory structs to prevent Stack Too Deep without requiring viaIR
+    struct ProposalDraft {
+        address proposer;
+        uint8 proposerLevel;
+        uint8 targetLevel;
+        uint256 multiplierBps;
+        uint256 quorumRequiredScaled;
+        uint256 votingPeriod;
+        bool isSettlementLiberation;
+        uint256 settlementRadiusMeters;
+    }
+
+    struct VoteContext {
+        uint256 proposalId;
+        address voter;
+        uint8 voterLevel;
+        bool support;
+        uint256 amountConsumedScaled;
+        uint256 leasedUsedScaled;
+        uint256 nativeUsedScaled;
+        uint256 effectiveImpactScaled;
+        uint256 remainingNativeScaled;
     }
 
     ICitizenshipLevelProvider public levelProvider;
@@ -408,12 +433,15 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
 
     error ZeroAddress();
     error InvalidCitizenLevel(uint8 level);
+    error NonCitizenCannotPropose();
+    error NonCitizenCannotLease();
     error CitizenFrozen(address citizen);
     error CooldownActive(uint256 nextAllowedTimestamp);
     error InsufficientHadETasar(uint256 availableScaled, uint256 requiredScaled);
     error ZeroAmount();
     error SelfLeaseNotAllowed();
     error InvalidMultiplier(uint256 multiplierBps);
+    error InvalidQuorum();
     error InvalidPenaltyBps(uint256 penaltyBps);
     error InvalidDelayBounds();
     error InvalidLeaseDuration();
@@ -551,7 +579,7 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ========================================================================
-    // Market Lease Functions (Anti-Double-Spend Deduction + Isolated Tranches)
+    // Market Lease Functions (Anti-Double-Spend Deduction + Bounded Tranches)
     // ========================================================================
 
     function marketLeaseCapacity(
@@ -559,30 +587,35 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
         address lessee,
         uint256 amountScaled,
         uint256 durationSeconds
-    ) external onlyRole(MARKET_ROLE) whenNotPaused {
+    ) external onlyRole(MARKET_ROLE) whenNotPaused nonReentrant {
         if (lessor == address(0) || lessee == address(0)) revert ZeroAddress();
         if (lessor == lessee) revert SelfLeaseNotAllowed();
         if (amountScaled == 0) revert ZeroAmount();
-        if (durationSeconds == 0) revert InvalidLeaseDuration();
+        if (durationSeconds == 0 || durationSeconds > MAX_LEASE_DURATION) {
+            revert InvalidLeaseDuration();
+        }
         if (_accounts[lessor].frozen) revert CitizenFrozen(lessor);
         if (_accounts[lessee].frozen) revert CitizenFrozen(lessee);
 
-        uint8 lessorLevel = _validatedLevel(lessor);
-        _validatedLevel(lessee);
+        {
+            uint8 lessorLevel = _validatedLevel(lessor);
+            uint8 lesseeLevel = _validatedLevel(lessee);
+            if (lessorLevel == 0 || lesseeLevel == 0) revert NonCitizenCannotLease();
 
-        uint256 lessorNative = _computeNativeCapacity(lessor, lessorLevel);
-        if (lessorNative < amountScaled) {
-            revert InsufficientHadETasar(lessorNative, amountScaled);
+            uint256 lessorNative = _computeNativeCapacity(lessor, lessorLevel);
+            if (lessorNative < amountScaled) {
+                revert InsufficientHadETasar(lessorNative, amountScaled);
+            }
+
+            // Deduct leased amount from lessor's native capacity to prevent double-spending
+            CitizenAccount storage lessorAcct = _accounts[lessor];
+            uint256 remainingLessorNative = lessorNative - amountScaled;
+
+            lessorAcct.initialized = true;
+            lessorAcct.storedBalanceScaled = remainingLessorNative;
+            lessorAcct.lastUpdate = block.timestamp;
+            lessorAcct.depletedAt = remainingLessorNative == 0 ? block.timestamp : 0;
         }
-
-        // Deduct leased amount from lessor's native capacity to prevent double-spending
-        CitizenAccount storage lessorAcct = _accounts[lessor];
-        uint256 remainingLessorNative = lessorNative - amountScaled;
-
-        lessorAcct.initialized = true;
-        lessorAcct.storedBalanceScaled = remainingLessorNative;
-        lessorAcct.lastUpdate = block.timestamp;
-        lessorAcct.depletedAt = remainingLessorNative == 0 ? block.timestamp : 0;
 
         _pruneExpiredLeases(lessee);
 
@@ -601,7 +634,7 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
         emit CapacityLeased(lessor, lessee, amountScaled, totalLeased, expiresAt);
     }
 
-    function marketRevokeLease(address lessee) external onlyRole(MARKET_ROLE) {
+    function marketRevokeLease(address lessee) external onlyRole(MARKET_ROLE) nonReentrant {
         if (lessee == address(0)) revert ZeroAddress();
         uint256 revoked = getLeasedHadETasar(lessee);
         delete _leaseTranches[lessee];
@@ -657,41 +690,25 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
         if (prop.id == 0) revert ProposalNotFound(proposalId);
         if (block.timestamp >= prop.votingEndsAt) revert VotingEnded(proposalId);
 
-        address voter = _msgSender();
-        if (hasVoted[proposalId][voter]) revert AlreadyVoted(proposalId, voter);
+        VoteContext memory ctx;
+        ctx.proposalId = proposalId;
+        ctx.voter = _msgSender();
+        ctx.support = support;
+        ctx.amountConsumedScaled = amountToConsumeScaled;
 
-        uint8 voterLevel = _validateVoteEligibility(voter);
-        (uint256 leasedUsed, uint256 nativeUsed, uint256 remainingNative) = _consumeCapacity(
-            voter,
-            voterLevel,
+        if (hasVoted[proposalId][ctx.voter]) revert AlreadyVoted(proposalId, ctx.voter);
+
+        ctx.voterLevel = _validateVoteEligibility(ctx.voter);
+        (ctx.leasedUsedScaled, ctx.nativeUsedScaled, ctx.remainingNativeScaled) = _consumeCapacity(
+            ctx.voter,
+            ctx.voterLevel,
             amountToConsumeScaled
         );
 
-        hasVoted[proposalId][voter] = true;
-        uint256 effectiveImpact = _recordVote(prop, voter, support, amountToConsumeScaled);
+        hasVoted[proposalId][ctx.voter] = true;
+        ctx.effectiveImpactScaled = _recordVote(prop, ctx.voter, support, amountToConsumeScaled);
 
-        emit HadETasarConsumed(
-            proposalId,
-            voter,
-            voterLevel,
-            support,
-            amountToConsumeScaled,
-            leasedUsed,
-            nativeUsed,
-            effectiveImpact,
-            remainingNative
-        );
-
-        if (address(proposalRuleHook) != address(0)) {
-            proposalRuleHook.onVoteCast(
-                proposalId,
-                voter,
-                voterLevel,
-                support,
-                amountToConsumeScaled,
-                effectiveImpact
-            );
-        }
+        _emitAndNotifyVote(ctx);
     }
 
     function executeProposal(uint256 proposalId) external onlyRole(EXECUTOR_ROLE) whenNotPaused nonReentrant {
@@ -722,7 +739,7 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ========================================================================
-    // Internal Helpers (Stack-Safe & Cleanly Separated)
+    // Internal Helpers (Stack-Safe without viaIR)
     // ========================================================================
 
     function _createStandardProposal(
@@ -731,48 +748,31 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
         uint256 baseQuorumScaled,
         uint256 customVotingPeriod
     ) internal returns (uint256 proposalId) {
-        address proposer = _msgSender();
-        if (_accounts[proposer].frozen) revert CitizenFrozen(proposer);
+        ProposalDraft memory draft;
+        draft.proposer = _msgSender();
+        if (_accounts[draft.proposer].frozen) revert CitizenFrozen(draft.proposer);
 
-        uint8 proposerLevel = _validatedLevel(proposer);
+        draft.proposerLevel = _validatedLevel(draft.proposer);
+        if (draft.proposerLevel == 0) revert NonCitizenCannotPropose();
         if (targetLevel > MAX_TIER) revert InvalidCitizenLevel(targetLevel);
-        if (targetLevel < proposerLevel) revert UnauthorizedTargetLevel(proposerLevel, targetLevel);
+        if (targetLevel > draft.proposerLevel) revert UnauthorizedTargetLevel(draft.proposerLevel, targetLevel);
         if (multiplierBps == 0 || multiplierBps > MAX_MULTIPLIER_BPS) {
             revert InvalidMultiplier(multiplierBps);
         }
 
-        uint256 resolvedVotingPeriod = _resolveVotingPeriod(
-            proposer,
-            proposerLevel,
+        draft.targetLevel = targetLevel;
+        draft.multiplierBps = multiplierBps;
+        draft.votingPeriod = _resolveVotingPeriod(draft, customVotingPeriod);
+        draft.quorumRequiredScaled = _resolveQuorum(
+            draft.proposerLevel,
             targetLevel,
             false,
-            0,
-            customVotingPeriod
+            baseQuorumScaled
         );
-        uint256 resolvedQuorum = _resolveQuorum(proposerLevel, targetLevel, false, baseQuorumScaled);
+        if (draft.quorumRequiredScaled == 0) revert InvalidQuorum();
 
-        proposalId = _storeProposal(
-            proposer,
-            proposerLevel,
-            targetLevel,
-            multiplierBps,
-            resolvedQuorum,
-            resolvedVotingPeriod,
-            false,
-            0
-        );
-
-        if (address(proposalRuleHook) != address(0)) {
-            proposalRuleHook.onProposalCreated(
-                proposalId,
-                proposer,
-                proposerLevel,
-                targetLevel,
-                false,
-                0,
-                multiplierBps
-            );
-        }
+        proposalId = _storeProposal(draft);
+        _notifyProposalCreated(proposalId, draft);
     }
 
     function _createSettlementProposal(
@@ -781,11 +781,12 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
         uint256 baseQuorumScaled,
         uint256 customVotingPeriod
     ) internal returns (uint256 proposalId) {
-        address proposer = _msgSender();
-        if (_accounts[proposer].frozen) revert CitizenFrozen(proposer);
+        ProposalDraft memory draft;
+        draft.proposer = _msgSender();
+        if (_accounts[draft.proposer].frozen) revert CitizenFrozen(draft.proposer);
 
-        uint8 proposerLevel = _validatedLevel(proposer);
-        if (proposerLevel != MAX_TIER) revert DadgozarOnly(proposerLevel);
+        draft.proposerLevel = _validatedLevel(draft.proposer);
+        if (draft.proposerLevel != MAX_TIER) revert DadgozarOnly(draft.proposerLevel);
         if (
             settlementRadiusMeters < MIN_SETTLEMENT_RADIUS ||
             settlementRadiusMeters > MAX_SETTLEMENT_RADIUS
@@ -796,57 +797,36 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
             revert InvalidMultiplier(multiplierBps);
         }
 
-        uint256 resolvedVotingPeriod = _resolveVotingPeriod(
-            proposer,
-            proposerLevel,
+        draft.targetLevel = MAX_TIER;
+        draft.multiplierBps = multiplierBps;
+        draft.isSettlementLiberation = true;
+        draft.settlementRadiusMeters = settlementRadiusMeters;
+        draft.votingPeriod = _resolveVotingPeriod(draft, customVotingPeriod);
+        draft.quorumRequiredScaled = _resolveQuorum(
+            draft.proposerLevel,
             MAX_TIER,
             true,
-            settlementRadiusMeters,
-            customVotingPeriod
+            baseQuorumScaled
         );
-        uint256 resolvedQuorum = _resolveQuorum(proposerLevel, MAX_TIER, true, baseQuorumScaled);
+        if (draft.quorumRequiredScaled == 0) revert InvalidQuorum();
 
-        proposalId = _storeProposal(
-            proposer,
-            proposerLevel,
-            MAX_TIER,
-            multiplierBps,
-            resolvedQuorum,
-            resolvedVotingPeriod,
-            true,
-            settlementRadiusMeters
-        );
-
-        if (address(proposalRuleHook) != address(0)) {
-            proposalRuleHook.onProposalCreated(
-                proposalId,
-                proposer,
-                proposerLevel,
-                MAX_TIER,
-                true,
-                settlementRadiusMeters,
-                multiplierBps
-            );
-        }
+        proposalId = _storeProposal(draft);
+        _notifyProposalCreated(proposalId, draft);
     }
 
     function _resolveVotingPeriod(
-        address proposer,
-        uint8 proposerLevel,
-        uint8 targetLevel,
-        bool isSettlementLiberation,
-        uint256 settlementRadiusMeters,
+        ProposalDraft memory draft,
         uint256 customVotingPeriod
     ) internal view returns (uint256 resolvedPeriod) {
         resolvedPeriod = customVotingPeriod == 0 ? defaultVotingPeriod : customVotingPeriod;
 
         if (address(proposalRuleHook) != address(0)) {
             uint256 hookPeriod = proposalRuleHook.resolveVotingPeriod(
-                proposer,
-                proposerLevel,
-                targetLevel,
-                isSettlementLiberation,
-                settlementRadiusMeters,
+                draft.proposer,
+                draft.proposerLevel,
+                draft.targetLevel,
+                draft.isSettlementLiberation,
+                draft.settlementRadiusMeters,
                 resolvedPeriod
             );
             if (hookPeriod != 0) {
@@ -859,49 +839,77 @@ contract HadETasarEngine is AccessControl, Pausable, ReentrancyGuard {
         }
     }
 
-    function _storeProposal(
-        address proposer,
-        uint8 proposerLevel,
-        uint8 targetLevel,
-        uint256 multiplierBps,
-        uint256 resolvedQuorum,
-        uint256 resolvedVotingPeriod,
-        bool isSettlementLiberation,
-        uint256 settlementRadiusMeters
-    ) internal returns (uint256 proposalId) {
+    function _storeProposal(ProposalDraft memory draft) internal returns (uint256 proposalId) {
         proposalId = ++proposalCount;
-        uint256 votingEndsAt = block.timestamp + resolvedVotingPeriod;
-        uint256 executableAt = votingEndsAt + defaultTimelockDelay;
+        Proposal storage prop = _proposals[proposalId];
+        prop.id = proposalId;
+        prop.proposer = draft.proposer;
+        prop.proposerLevel = draft.proposerLevel;
+        prop.targetLevel = draft.targetLevel;
+        prop.multiplierBps = draft.multiplierBps;
+        prop.quorumRequiredScaled = draft.quorumRequiredScaled;
+        prop.createdAt = block.timestamp;
+        prop.votingEndsAt = block.timestamp + draft.votingPeriod;
+        prop.executableAt = prop.votingEndsAt + defaultTimelockDelay;
+        prop.isSettlementLiberation = draft.isSettlementLiberation;
+        prop.settlementRadiusMeters = draft.settlementRadiusMeters;
 
-        _proposals[proposalId] = Proposal({
-            id: proposalId,
-            proposer: proposer,
-            proposerLevel: proposerLevel,
-            targetLevel: targetLevel,
-            multiplierBps: multiplierBps,
-            quorumRequiredScaled: resolvedQuorum,
-            forVotesScaled: 0,
-            againstVotesScaled: 0,
-            createdAt: block.timestamp,
-            votingEndsAt: votingEndsAt,
-            executableAt: executableAt,
-            isSettlementLiberation: isSettlementLiberation,
-            settlementRadiusMeters: settlementRadiusMeters,
-            executed: false
-        });
+        _emitProposalCreated(proposalId);
+    }
 
+    function _emitProposalCreated(uint256 proposalId) internal {
+        Proposal storage prop = _proposals[proposalId];
         emit ProposalCreated(
             proposalId,
-            proposer,
-            proposerLevel,
-            targetLevel,
-            multiplierBps,
-            resolvedQuorum,
-            votingEndsAt,
-            executableAt,
-            isSettlementLiberation,
-            settlementRadiusMeters
+            prop.proposer,
+            prop.proposerLevel,
+            prop.targetLevel,
+            prop.multiplierBps,
+            prop.quorumRequiredScaled,
+            prop.votingEndsAt,
+            prop.executableAt,
+            prop.isSettlementLiberation,
+            prop.settlementRadiusMeters
         );
+    }
+
+    function _notifyProposalCreated(uint256 proposalId, ProposalDraft memory draft) internal {
+        if (address(proposalRuleHook) != address(0)) {
+            proposalRuleHook.onProposalCreated(
+                proposalId,
+                draft.proposer,
+                draft.proposerLevel,
+                draft.targetLevel,
+                draft.isSettlementLiberation,
+                draft.settlementRadiusMeters,
+                draft.multiplierBps
+            );
+        }
+    }
+
+    function _emitAndNotifyVote(VoteContext memory ctx) internal {
+        emit HadETasarConsumed(
+            ctx.proposalId,
+            ctx.voter,
+            ctx.voterLevel,
+            ctx.support,
+            ctx.amountConsumedScaled,
+            ctx.leasedUsedScaled,
+            ctx.nativeUsedScaled,
+            ctx.effectiveImpactScaled,
+            ctx.remainingNativeScaled
+        );
+
+        if (address(proposalRuleHook) != address(0)) {
+            proposalRuleHook.onVoteCast(
+                ctx.proposalId,
+                ctx.voter,
+                ctx.voterLevel,
+                ctx.support,
+                ctx.amountConsumedScaled,
+                ctx.effectiveImpactScaled
+            );
+        }
     }
 
     function _validateVoteEligibility(address voter) internal view returns (uint8 voterLevel) {

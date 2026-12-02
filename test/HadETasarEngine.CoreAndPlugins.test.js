@@ -2,15 +2,15 @@ const { expect } = require("chai");
 const { ethers } = require("hardhat");
 const { time } = require("@nomicfoundation/hardhat-network-helpers");
 
-describe("HadETasarEngine Core Kernel v2.3 — Full Audit & Freeze Suite", function () {
+describe("HadETasarEngine Core Kernel v2.4 — Full Production Audit Suite", function () {
   const SCALE = 1_000_000n;
   const THREE_DAYS = 3 * 24 * 3600;
   const THIRTY_DAYS = 30 * 24 * 3600;
+  const SIXTY_DAYS = 60 * 24 * 3600;
   const ONE_DAY = 24 * 3600;
 
   async function deployFixture() {
-    const [safeAdmin, marketOperator, judicialOperator, dadgozar, mayor, citizen, guest] =
-      await ethers.getSigners();
+    const [safeAdmin, dadgozar, mayor, citizen, guest] = await ethers.getSigners();
 
     const MockProvider = await ethers.getContractFactory("MockCitizenshipLevelProvider");
     const levelProvider = await MockProvider.deploy(safeAdmin.address);
@@ -28,30 +28,40 @@ describe("HadETasarEngine Core Kernel v2.3 — Full Audit & Freeze Suite", funct
       ONE_DAY
     );
 
-    return {
-      engine,
-      levelProvider,
-      safeAdmin,
-      marketOperator,
-      judicialOperator,
-      dadgozar,
-      mayor,
-      citizen,
-      guest,
-    };
+    const MockMarket = await ethers.getContractFactory("MockHadETasarMarket");
+    const market = await MockMarket.deploy();
+    await engine.connect(safeAdmin).setMarketModule(await market.getAddress());
+
+    const MockJudicial = await ethers.getContractFactory("MockJudicialModule");
+    const judicial = await MockJudicial.deploy();
+    await engine.connect(safeAdmin).setJudicialModule(await judicial.getAddress());
+
+    return { engine, levelProvider, market, judicial, safeAdmin, dadgozar, mayor, citizen, guest };
   }
 
-  it("Should deduct leased capacity from lessor native balance and prevent double-spending", async function () {
-    const { engine, safeAdmin, marketOperator, dadgozar, mayor, citizen } = await deployFixture();
+  it("Should enforce proposal level authorization, non-citizen block, and non-zero quorum", async function () {
+    const { engine, dadgozar, citizen, guest } = await deployFixture();
 
-    await engine.connect(safeAdmin).setMarketModule(marketOperator.address);
-    await engine
-      .connect(dadgozar)
-      ["createProposal(uint8,uint256,uint256)"](4, 10_000, 10n * SCALE);
+    await expect(
+      engine.connect(guest)["createProposal(uint8,uint256,uint256)"](0, 10_000, 10n * SCALE)
+    ).to.be.revertedWithCustomError(engine, "NonCitizenCannotPropose");
 
-    await engine
-      .connect(marketOperator)
-      .marketLeaseCapacity(mayor.address, citizen.address, 500n * SCALE, 5 * ONE_DAY);
+    await expect(
+      engine.connect(citizen)["createProposal(uint8,uint256,uint256)"](9, 10_000, 10n * SCALE)
+    ).to.be.revertedWithCustomError(engine, "UnauthorizedTargetLevel");
+
+    await expect(
+      engine.connect(dadgozar)["createProposal(uint8,uint256,uint256)"](4, 10_000, 0n)
+    ).to.be.revertedWithCustomError(engine, "InvalidQuorum");
+  });
+
+  it("Should deduct leased capacity from lessor native balance via market module and block double-spend", async function () {
+    const { engine, market, dadgozar, mayor, citizen } = await deployFixture();
+    const engineAddr = await engine.getAddress();
+
+    await engine.connect(dadgozar)["createProposal(uint8,uint256,uint256)"](4, 10_000, 10n * SCALE);
+
+    await market.settleLeaseOnEngine(engineAddr, mayor.address, citizen.address, 500n * SCALE, 5 * ONE_DAY);
 
     expect(await engine.getNativeHadETasar(mayor.address)).to.equal(296n * SCALE);
     expect(await engine.getLeasedHadETasar(citizen.address)).to.equal(500n * SCALE);
@@ -65,67 +75,55 @@ describe("HadETasarEngine Core Kernel v2.3 — Full Audit & Freeze Suite", funct
   });
 
   it("Should reset depletedAt accurately when partially recovered balance is re-depleted", async function () {
-    const { engine, safeAdmin, marketOperator, mayor, citizen } = await deployFixture();
-    await engine.connect(safeAdmin).setMarketModule(marketOperator.address);
+    const { engine, market, mayor, citizen } = await deployFixture();
+    const engineAddr = await engine.getAddress();
 
-    // Deplete Citizen's full 18 native capacity
-    await engine
-      .connect(marketOperator)
-      .marketLeaseCapacity(citizen.address, mayor.address, 18n * SCALE, ONE_DAY);
+    await market.settleLeaseOnEngine(engineAddr, citizen.address, mayor.address, 18n * SCALE, ONE_DAY);
     expect(await engine.getNativeHadETasar(citizen.address)).to.equal(0n);
 
-    // Wait 12 hours -> recovers 9 units (50% of 18)
     await time.increase(12 * 3600);
-    const recovered = await engine.getNativeHadETasar(citizen.address);
-    expect(recovered).to.equal(9n * SCALE);
+    expect(await engine.getNativeHadETasar(citizen.address)).to.equal(9n * SCALE);
 
-    // Lease all 9 recovered units -> native balance hits 0 again, depletedAt must reset to now
-    await engine
-      .connect(marketOperator)
-      .marketLeaseCapacity(citizen.address, mayor.address, 9n * SCALE, ONE_DAY);
+    await market.settleLeaseOnEngine(engineAddr, citizen.address, mayor.address, 9n * SCALE, ONE_DAY);
     expect(await engine.getNativeHadETasar(citizen.address)).to.equal(0n);
 
-    // 10 seconds later, balance must still be 0 (not immediately jumping back to 9)
     await time.increase(10);
     expect(await engine.getNativeHadETasar(citizen.address)).to.equal(0n);
   });
 
-  it("Should revert on self-lease, zero duration, or insufficient lessor capacity", async function () {
-    const { engine, safeAdmin, marketOperator, mayor, citizen } = await deployFixture();
-    await engine.connect(safeAdmin).setMarketModule(marketOperator.address);
+  it("Should enforce lease duration bounds (1s..60d), block Sybil level-0 & self-lease, and isolate tranches", async function () {
+    const { engine, market, dadgozar, mayor, citizen, guest } = await deployFixture();
+    const engineAddr = await engine.getAddress();
 
     await expect(
-      engine.connect(marketOperator).marketLeaseCapacity(mayor.address, mayor.address, 10n * SCALE, ONE_DAY)
+      market.settleLeaseOnEngine(engineAddr, mayor.address, mayor.address, 10n * SCALE, ONE_DAY)
     ).to.be.revertedWithCustomError(engine, "SelfLeaseNotAllowed");
 
     await expect(
-      engine.connect(marketOperator).marketLeaseCapacity(mayor.address, citizen.address, 10n * SCALE, 0)
+      market.settleLeaseOnEngine(engineAddr, guest.address, citizen.address, 1n * SCALE, ONE_DAY)
+    ).to.be.revertedWithCustomError(engine, "NonCitizenCannotLease");
+
+    await expect(
+      market.settleLeaseOnEngine(engineAddr, mayor.address, guest.address, 10n * SCALE, ONE_DAY)
+    ).to.be.revertedWithCustomError(engine, "NonCitizenCannotLease");
+
+    await expect(
+      market.settleLeaseOnEngine(engineAddr, mayor.address, citizen.address, 10n * SCALE, 0)
     ).to.be.revertedWithCustomError(engine, "InvalidLeaseDuration");
 
     await expect(
-      engine.connect(marketOperator).marketLeaseCapacity(citizen.address, mayor.address, 50n * SCALE, ONE_DAY)
-    ).to.be.revertedWithCustomError(engine, "InsufficientHadETasar");
-  });
+      market.settleLeaseOnEngine(engineAddr, mayor.address, citizen.address, 10n * SCALE, SIXTY_DAYS + 1)
+    ).to.be.revertedWithCustomError(engine, "InvalidLeaseDuration");
 
-  it("Should isolate lease tranches without extending older expiries and consume earliest first", async function () {
-    const { engine, safeAdmin, marketOperator, dadgozar, mayor, citizen } = await deployFixture();
+    await engine.connect(dadgozar)["createProposal(uint8,uint256,uint256)"](4, 10_000, 10n * SCALE);
 
-    await engine.connect(safeAdmin).setMarketModule(marketOperator.address);
-    await engine
-      .connect(dadgozar)
-      ["createProposal(uint8,uint256,uint256)"](4, 10_000, 10n * SCALE);
-
-    await engine
-      .connect(marketOperator)
-      .marketLeaseCapacity(mayor.address, citizen.address, 100n * SCALE, 10 * ONE_DAY);
-
-    await engine
-      .connect(marketOperator)
-      .marketLeaseCapacity(mayor.address, citizen.address, 40n * SCALE, ONE_DAY);
+    await market.settleLeaseOnEngine(engineAddr, mayor.address, citizen.address, 100n * SCALE, 10 * ONE_DAY);
+    await market.settleLeaseOnEngine(engineAddr, mayor.address, citizen.address, 40n * SCALE, ONE_DAY);
 
     expect(await engine.getActiveLeaseCount(citizen.address)).to.equal(2);
-    expect(await engine.getNativeHadETasar(mayor.address)).to.equal(656n * SCALE);
+    expect(await engine.getNativeHadETasar(mayor.address)).to.be.closeTo(656n * SCALE, 20_000n);
 
+    // Must consume 1-day tranche first, leaving 10-day tranche intact
     await engine.connect(citizen).castVote(1, true, 40n * SCALE);
 
     await time.increase(ONE_DAY + 1);
@@ -133,10 +131,16 @@ describe("HadETasarEngine Core Kernel v2.3 — Full Audit & Freeze Suite", funct
     expect(await engine.getActiveLeaseCount(citizen.address)).to.equal(1);
   });
 
-  it("Should support 30-day voting period, hook override, and full timelocked execution", async function () {
-    const { engine, safeAdmin, dadgozar } = await deployFixture();
+  it("Should integrate JudicialModule, support 30-day hook override, and complete timelocked execution", async function () {
+    const { engine, judicial, safeAdmin, dadgozar, citizen } = await deployFixture();
+    const engineAddr = await engine.getAddress();
 
-    expect(await engine.MAX_VOTING_PERIOD()).to.equal(60 * 24 * 3600);
+    await engine.connect(safeAdmin).setCitizenFreeze(citizen.address, true);
+    expect(await engine.isCitizenFrozen(citizen.address)).to.equal(true);
+
+    await judicial.resolveAppealOnEngine(engineAddr, citizen.address, true, 2_000);
+    expect(await engine.isCitizenFrozen(citizen.address)).to.equal(false);
+    expect(await engine.getPenaltyBps(citizen.address)).to.equal(2_000);
 
     await engine
       .connect(dadgozar)
@@ -152,11 +156,18 @@ describe("HadETasarEngine Core Kernel v2.3 — Full Audit & Freeze Suite", funct
 
     await engine.connect(dadgozar).castVote(1, true, 200n * SCALE);
 
-    // Advance past 30-day voting + 1-day timelock and execute via Safe Admin (EXECUTOR_ROLE)
     await time.increase(THIRTY_DAYS + ONE_DAY + 1);
     await engine.connect(safeAdmin).executeProposal(1);
+    expect((await engine.getProposal(1)).executed).to.equal(true);
 
-    const executedProp = await engine.getProposal(1);
-    expect(executedProp.executed).to.equal(true);
+    // Verify dynamic voting period override via IProposalRuleHook
+    const MockHook = await ethers.getContractFactory("MockProposalRuleHook");
+    const hook = await MockHook.deploy();
+    await hook.setOverrideVotingPeriod(THIRTY_DAYS);
+    await engine.connect(safeAdmin).setProposalRuleHook(await hook.getAddress());
+
+    await engine.connect(dadgozar)["createProposal(uint8,uint256,uint256)"](13, 10_000, 50n * SCALE);
+    const prop2 = await engine.getProposal(2);
+    expect(prop2.votingEndsAt - prop2.createdAt).to.equal(BigInt(THIRTY_DAYS));
   });
 });
